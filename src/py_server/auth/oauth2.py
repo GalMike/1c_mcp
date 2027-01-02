@@ -192,21 +192,23 @@ class OAuth2Service:
 		self.access_ttl = access_ttl
 		self.refresh_ttl = refresh_ttl
 	
-	def generate_prm_document(self, public_url: str) -> dict:
+	def generate_prm_document(self, public_url: str, issuer: Optional[str] = None) -> dict:
 		"""Сгенерировать Protected Resource Metadata документ (RFC 9728).
 		
 		Args:
-			public_url: Публичный URL прокси
+			public_url: Публичный URL ресурса
+			issuer: Идентификатор сервера авторизации
 			
 		Returns:
 			PRM документ
 		"""
-		public_url = public_url.rstrip('/')
+		resource = public_url.rstrip('/')
+		issuer = issuer or resource
 		return {
-			"resource": public_url,
-			"authorization_servers": [public_url],
-			"authorization_endpoint": f"{public_url}/authorize",
-			"token_endpoint": f"{public_url}/token",
+			"resource": resource,
+			"authorization_servers": [issuer],
+			"authorization_endpoint": f"{issuer}/authorize",
+			"token_endpoint": f"{issuer}/token",
 			"code_challenge_methods_supported": ["S256"]
 		}
 	

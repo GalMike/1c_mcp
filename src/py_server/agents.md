@@ -525,9 +525,9 @@ class OAuth2Service:
 
 **Методы:**
 
-1. `generate_prm_document(public_url: str) -> dict`
+1. `generate_prm_document(public_url: str, issuer: Optional[str] = None) -> dict`
    - Генерация Protected Resource Metadata (RFC 9728)
-   - Возвращает JSON с `resource`, `authorization_servers`, endpoints
+   - `resource` сохраняет старое написание без конечного слэша. Для `authorization_servers`, адресов OAuth2 и `iss` используется единый `issuer` из `_get_public_urls`.
 
 2. `generate_authorization_code(login, password, redirect_uri, code_challenge) -> str`
    - Генерация случайного кода (secrets.token_urlsafe)

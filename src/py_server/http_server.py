@@ -6,9 +6,10 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from html import escape
-from typing import Dict, Any, Optional
+from typing import Dict, Any, NamedTuple, Optional
 from urllib.parse import urlencode, parse_qs, urlsplit
 
+from pydantic import AnyHttpUrl
 from fastapi import FastAPI, Request, Response, HTTPException, Form
 from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +29,26 @@ from .auth import OAuth2Service, OAuth2Store
 
 
 logger = logging.getLogger(__name__)
+
+
+class OAuthURLs(NamedTuple):
+	resource: str
+	issuer: str
+
+
+def _oauth_urls(url: str) -> OAuthURLs:
+	"""Сохраняем идентификатор ресурса, нормализуем только адрес сервера авторизации."""
+	parts = urlsplit(url)
+	if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+			or parts.port == 0 or parts.netloc.endswith(":") or any(c in url for c in "?#\\")
+			or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+			or "%" in parts.netloc):
+		raise ValueError("Некорректный публичный URL OAuth2")
+
+	# Разбираем отдельно от пути, чтобы сохранить его регистр и percent-encoding.
+	origin = AnyHttpUrl(f"{parts.scheme}://{parts.netloc}")
+	issuer = str(origin).rstrip("/") + parts.path.rstrip("/")
+	return OAuthURLs(url.rstrip("/"), issuer)
 
 
 class OAuth2BearerMiddleware(BaseHTTPMiddleware):
@@ -112,6 +133,18 @@ class MCPHttpServer:
 			)
 			logger.info("OAuth2 авторизация включена")
 			self._allowed_redirect_uris = self._read_allowed_redirect_uris()
+			self._public_urls = None
+			if config.public_url:
+				try:
+					self._public_urls = _oauth_urls(config.public_url)
+				except ValueError:
+					raise ValueError("Некорректный MCP_PUBLIC_URL: ожидается HTTP(S) URL без учётных данных, query и fragment") from None
+				if self._public_urls.issuer != config.public_url:
+					logger.warning("OAuth2 issuer приведён к %s. Сохранённым подключениям может потребоваться повторный вход.", self._public_urls.issuer)
+				if self._public_urls.issuer.startswith("http://"):
+					logger.warning("Для OAuth2 по RFC 9207 требуется HTTPS. Проверьте MCP_PUBLIC_URL.")
+			else:
+				logger.warning("OAuth2 issuer зависит от Host и схемы запроса. За обратным прокси задайте MCP_PUBLIC_URL.")
 		
 		self.app = FastAPI(
 			title="1C MCP Proxy",
@@ -462,35 +495,30 @@ class MCPHttpServer:
 			headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'"}
 		)
 
+	def _get_public_urls(self, request: Request) -> OAuthURLs:
+		if self._public_urls:
+			return self._public_urls
+		host = request.headers.get("host", "")
+		try:
+			if not host or "/" in host:
+				raise ValueError
+			return _oauth_urls(f"{request.url.scheme}://{host}")
+		except ValueError:
+			raise HTTPException(status_code=400, detail="Некорректный Host") from None
+
 	def _register_oauth2_routes(self):
 		"""Регистрация OAuth2 маршрутов."""
 
 		@self.app.get("/.well-known/oauth-protected-resource")
 		async def well_known_prm(request: Request):
 			"""Protected Resource Metadata (RFC 9728)."""
-			# Определяем публичный URL
-			if self.config.public_url:
-				public_url = self.config.public_url
-			else:
-				# Формируем из текущего запроса
-				scheme = request.url.scheme
-				netloc = request.headers.get("host", f"{request.client.host}:{request.url.port}")
-				public_url = f"{scheme}://{netloc}"
-			
-			return self.oauth2_service.generate_prm_document(public_url)
-		
+			urls = self._get_public_urls(request)
+			return self.oauth2_service.generate_prm_document(urls.resource, urls.issuer)
+
 		@self.app.get("/.well-known/oauth-authorization-server")
 		async def well_known_as_metadata(request: Request):
 			"""Authorization Server Metadata (RFC 8414)."""
-			# Определяем публичный URL
-			if self.config.public_url:
-				base_url = self.config.public_url
-			else:
-				# Формируем из текущего запроса
-				scheme = request.url.scheme
-				netloc = request.headers.get("host", f"{request.client.host}:{request.url.port}")
-				base_url = f"{scheme}://{netloc}"
-			
+			base_url = self._get_public_urls(request).issuer
 			return {
 				"issuer": base_url,
 				"authorization_endpoint": f"{base_url}/authorize",
@@ -642,6 +670,7 @@ class MCPHttpServer:
 			if not self._is_redirect_uri_allowed(redirect_uri):
 				return self._redirect_uri_error(redirect_uri)
 
+			issuer = self._get_public_urls(request).issuer
 			# Валидация креденшилов через вызов к 1С health endpoint
 			try:
 				async with httpx.AsyncClient(timeout=10.0) as client:
@@ -724,9 +753,7 @@ class MCPHttpServer:
 			params = {"code": code}
 			if state:
 				params["state"] = state
-			# Адрес сервера авторизации (RFC 9207). Клиент сверяет его с issuer посимвольно,
-			# поэтому берём значение из самих метаданных
-			params["iss"] = (await well_known_as_metadata(request))["issuer"]
+			params["iss"] = issuer
 			
 			# У redirect_uri могут быть свои параметры запроса (RFC 6749, п. 3.1.2)
 			separator = "&" if "?" in redirect_uri else "?"
