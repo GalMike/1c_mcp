@@ -69,7 +69,7 @@ def create_parser() -> argparse.ArgumentParser:
   MCP_OAUTH2_CODE_TTL    - TTL authorization code в секундах (по умолчанию: 120)
   MCP_OAUTH2_ACCESS_TTL  - TTL access token в секундах (по умолчанию: 3600)
   MCP_OAUTH2_REFRESH_TTL - TTL refresh token в секундах (по умолчанию: 1209600)
-  MCP_OAUTH2_ALLOWED_REDIRECT_URIS - Дополнительные точные адреса возврата через запятую (по умолчанию только loopback)
+  MCP_OAUTH2_ALLOWED_REDIRECT_URIS - Пусто — внешние адреса с подтверждением. Иначе только перечисленные через запятую, включая локальные.
 		"""
 	)
 	

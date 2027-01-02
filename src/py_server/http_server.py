@@ -3,11 +3,12 @@
 import asyncio
 import json
 import logging
-import re
+import secrets
 from contextlib import asynccontextmanager
 from html import escape
+from time import time
 from typing import Dict, Any, NamedTuple, Optional
-from urllib.parse import urlencode, parse_qs, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from pydantic import AnyHttpUrl
 from fastapi import FastAPI, Request, Response, HTTPException, Form
@@ -25,6 +26,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .mcp_server import MCPProxy, current_onec_credentials
 from .onec_client import mask_unlock_code, mask_unlock_code_in_log
 from .config import Config
+from .auth.redirects import CLIENT_PREFIX, RedirectPolicy, destination, is_local, valid_redirect
 from .auth import OAuth2Service, OAuth2Store
 
 
@@ -132,7 +134,7 @@ class MCPHttpServer:
 				refresh_ttl=config.oauth2_refresh_ttl
 			)
 			logger.info("OAuth2 авторизация включена")
-			self._allowed_redirect_uris = self._read_allowed_redirect_uris()
+			self._redirects = RedirectPolicy(config.oauth2_allowed_redirect_uris)
 			self._public_urls = None
 			if config.public_url:
 				try:
@@ -422,79 +424,6 @@ class MCPHttpServer:
 		if self.config.auth_mode == "oauth2":
 			self._register_oauth2_routes()
 	
-	def _read_allowed_redirect_uris(self) -> set[str]:
-		"""Проверить настройку один раз при запуске OAuth2."""
-		value = (self.config.oauth2_allowed_redirect_uris or "").strip()
-		if not value:
-			return set()
-		if value == "*":
-			logger.warning(
-				"MCP_OAUTH2_ALLOWED_REDIRECT_URIS=*: проверка списка отключена. "
-				"Код авторизации может уйти на чужой адрес."
-			)
-			return {"*"}
-		if "*" in value:
-			raise ValueError(
-				"MCP_OAUTH2_ALLOWED_REDIRECT_URIS: шаблоны больше не поддерживаются. "
-				"Удалите шаблоны localhost, 127.0.0.1 и [::1]. Для внешних клиентов "
-				"укажите полные адреса возврата через запятую без '*'."
-			)
-		allowed = {uri.strip() for uri in value.split(",")}
-		if not all(self._valid_redirect_uri(uri) for uri in allowed):
-			raise ValueError(
-				"MCP_OAUTH2_ALLOWED_REDIRECT_URIS: укажите полные адреса возврата "
-				"без имени пользователя, пароля и фрагмента (#) через запятую."
-			)
-		return allowed
-
-	@staticmethod
-	def _valid_redirect_uri(uri: str) -> bool:
-		# Не позволяем парсеру незаметно отбросить пробелы или управляющие символы.
-		if not uri or not uri.isprintable() or " " in uri or "\\" in uri or "#" in uri:
-			return False
-		try:
-			parts = urlsplit(uri)
-			if not parts.scheme or parts.username is not None or parts.port == 0:
-				return False
-			if parts.scheme in ("http", "https"):
-				return bool(parts.hostname) and not parts.netloc.endswith(":")
-			# Клиенты с собственной схемой могут использовать URI вида app:/callback.
-			return parts.scheme not in ("javascript", "data", "file", "vbscript") and bool(parts.netloc or parts.path)
-		except ValueError:
-			return False
-
-	def _is_redirect_uri_allowed(self, redirect_uri: str) -> bool:
-		if not self._valid_redirect_uri(redirect_uri):
-			return False
-		parts = urlsplit(redirect_uri)
-		# Проверяем всю адресную часть, включая синтаксис порта. Путь выбирает клиент.
-		if parts.scheme in ("http", "https") and re.fullmatch(
-			r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", parts.netloc, re.ASCII | re.IGNORECASE
-		):
-			return True
-		return "*" in self._allowed_redirect_uris or redirect_uri in self._allowed_redirect_uris
-
-	def _redirect_uri_error(self, redirect_uri: str) -> HTMLResponse:
-		logger.warning("Отклонён redirect_uri при авторизации OAuth2")
-		if self._valid_redirect_uri(redirect_uri) and not any(c in redirect_uri for c in "*,"):
-			address = escape(redirect_uri)
-			message = (
-				f"<p>Приложение запросило адрес <code>{address}</code></p>"
-				"<p>Сверьте его с документацией или настройками приложения. "
-				"Только если адрес совпадает и вы доверяете приложению, добавьте его "
-				"в <code>MCP_OAUTH2_ALLOWED_REDIRECT_URIS</code> в файле <code>.env</code> прокси. "
-				"Если список уже есть, допишите адрес через запятую. Для пустого списка:</p>"
-				f"<pre>MCP_OAUTH2_ALLOWED_REDIRECT_URIS={address}</pre>"
-				"<p>Перезапустите прокси и повторите подключение.</p>"
-			)
-		else:
-			message = "<p>Проверьте формат redirect_uri в настройках приложения.</p>"
-		return HTMLResponse(
-			content=f'<!doctype html><html lang="ru"><body><h1>Адрес возврата не разрешён</h1>{message}</body></html>',
-			status_code=400,
-			headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'"}
-		)
-
 	def _get_public_urls(self, request: Request) -> OAuthURLs:
 		if self._public_urls:
 			return self._public_urls
@@ -536,45 +465,49 @@ class MCPHttpServer:
 				"authorization_response_iss_parameter_supported": True  # RFC 9207
 			}
 		
+		policy = self._redirects
+		form_headers = {
+			"Cache-Control": "no-store",
+			"Referrer-Policy": "no-referrer",
+			"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+		}
+
+		def bound_client(client_id):
+			# Старые клиенты могли не передавать client_id при обновлении токенов.
+			return client_id if client_id and client_id.startswith(CLIENT_PREFIX) else None
+
+		def callback(login, **params):
+			if login.state:
+				params["state"] = login.state
+			params["iss"] = login.issuer
+			separator = "&" if "?" in login.redirect_uri else "?"
+			return RedirectResponse(login.redirect_uri + separator + urlencode(params), status_code=302,
+									headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
 		@self.app.post("/register")
 		async def register_client(request: Request):
-			"""Dynamic Client Registration (RFC 7591) - упрощённая версия.
-			
-			Всегда возвращает фиксированный client_id для публичного клиента.
-			Игнорирует параметры регистрации, т.к. у нас нет реальной БД клиентов.
-			"""
+			"""Динамическая регистрация публичного клиента. Не заменяет согласие пользователя."""
 			try:
 				body = await request.json()
-				logger.debug(f"Client registration request: {body}")
-			except:
-				body = {}
-
-			# Возвращаем клиенту ровно те redirect_uris, которые он прислал:
-			# клиенты (open-webui и др.) строят ссылку на /authorize из первого
-			# элемента ответа, поэтому добавлять сюда свои адреса нельзя
-			redirect_uris = [uri for uri in body.get("redirect_uris", []) if uri]
-
-			# Других значений в OpenID Connect Registration нет, по умолчанию — web
+			except ValueError:
+				body = None
+			if not isinstance(body, dict):
+				return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+			uris = body.get("redirect_uris")
+			if (not isinstance(uris, list) or not 1 <= len(uris) <= 32
+					or not all(valid_redirect(uri) for uri in uris) or sum(map(len, uris)) > 8192):
+				return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
 			application_type = body.get("application_type")
-			if application_type not in ("web", "native"):
-				application_type = "web"
-
-			# Возвращаем фиксированные данные публичного клиента
-			client_data = {
-				"client_id": "mcp-public-client",
-				"client_secret": "",  # Пустой для публичного клиента
-				"client_id_issued_at": 1640000000,  # Фиксированная дата
+			return JSONResponse({
+				"client_id": policy.register(uris),
+				"client_id_issued_at": int(time()),
 				"grant_types": ["authorization_code", "refresh_token"],
 				"response_types": ["code"],
-				"redirect_uris": redirect_uris,
-				"token_endpoint_auth_method": "none",  # Публичный клиент
-				"application_type": application_type
-			}
+				"redirect_uris": uris,
+				"token_endpoint_auth_method": "none",
+				"application_type": application_type if application_type in ("native", "web") else "web"
+			}, status_code=201, headers={"Cache-Control": "no-store"})
 
-			logger.info(f"Client registration: вернули client_id='mcp-public-client', redirect_uris={redirect_uris}")
-
-			return client_data
-		
 		@self.app.get("/authorize")
 		async def authorize_get(
 			request: Request,
@@ -605,72 +538,93 @@ class MCPHttpServer:
 					status_code=400
 				)
 
-			if not self._is_redirect_uri_allowed(redirect_uri):
-				return self._redirect_uri_error(redirect_uri)
+			if not policy.permits(client_id, redirect_uri):
+				return HTMLResponse("Адрес возврата не разрешён. Проверьте регистрацию приложения "
+									"и список разрешённых адресов у администратора.", status_code=400, headers=form_headers)
 
-			# Сохраняем параметры в query для формы
-			query_params = urlencode({
-				"redirect_uri": redirect_uri,
-				"state": state or "",
-				"code_challenge": code_challenge
-			})
-			
+			issuer = self._get_public_urls(request).issuer
+			tx = policy.begin(client_id, redirect_uri, state, code_challenge, issuer)
+			notice = cancel = ""
+			button = "Войти"
+			if not is_local(redirect_uri):
+				notice = (
+					"<p>После входа приложение получит доступ к 1С с вашими правами.</p>"
+					f"<p>Код авторизации получит <strong>{escape(destination(redirect_uri))}</strong></p>"
+					f"<details><summary>Полный адрес возврата</summary><code>{escape(redirect_uri)}</code></details>"
+					"<p>Разрешайте доступ, только если сами начали подключение и узнаёте получателя.</p>"
+				)
+				button = "Разрешить доступ"
+				# Отдельная форма не отправляет логин и пароль при отмене.
+				cancel = (f'<form method="post"><input type="hidden" name="tx" value="{tx}">'
+						  '<button name="action" value="cancel">Отмена</button></form>')
+
 			# HTML форма для ввода креденшилов 1С
 			html_content = f"""
 			<!DOCTYPE html>
 			<html>
 			<head>
 				<meta charset="utf-8">
+				<meta name="viewport" content="width=device-width, initial-scale=1">
 				<title>Авторизация 1С MCP</title>
 				<style>
 					body {{ font-family: Arial, sans-serif; max-width: 400px; margin: 50px auto; padding: 20px; }}
 					h1 {{ color: #333; }}
 					form {{ display: flex; flex-direction: column; }}
 					label {{ margin-top: 10px; color: #666; }}
+					input, button {{ font-size: 16px; }}
 					input {{ padding: 8px; margin-top: 5px; border: 1px solid #ddd; border-radius: 4px; }}
-					button {{ margin-top: 20px; padding: 10px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; }}
+					button {{ margin-top: 20px; padding: 10px; background: #0864bc; color: white; border: none; border-radius: 4px; cursor: pointer; }}
+					strong, code {{ overflow-wrap: anywhere; }}
 					button:hover {{ background: #0056b3; }}
+					button[value="cancel"] {{ margin-top: 8px; background: #edf2f7; color: #23344b; }}
+					summary {{ cursor: pointer; }}
 					.error {{ color: red; margin-top: 10px; }}
 				</style>
 			</head>
 			<body>
 				<h1>Вход в 1С</h1>
-				<p>Введите учётные данные пользователя 1С:</p>
-				<form method="post" action="/authorize?{query_params}">
+				{notice}
+				<p>Введите учётные данные пользователя 1С</p>
+				<form method="post">
+					<input type="hidden" name="tx" value="{tx}">
 					<label for="username">Логин:</label>
 					<input type="text" id="username" name="username" required autofocus>
 					
 					<label for="password">Пароль:</label>
 					<input type="password" id="password" name="password">
 
-					<button type="submit">Войти</button>
+					<button type="submit" name="action" value="allow">{button}</button>
 				</form>
+				{cancel}
 			</body>
 			</html>
 			"""
-			return HTMLResponse(content=html_content)
-		
+			page = HTMLResponse(content=html_content, headers=form_headers)
+			page.set_cookie("oauth_" + tx[:16], tx, max_age=300, httponly=True, samesite="lax",
+							secure=request.url.scheme == "https", path=request.url.path)
+			return page
+
 		@self.app.post("/authorize")
 		async def authorize_post(
 			request: Request,
-			username: str = Form(...),
-			# Пароль необязателен: в 1С он может быть не задан
-			password: str = Form(""),
-			redirect_uri: str = None,
-			state: str = None,
-			code_challenge: str = None
+			tx: str = Form(""),
+			action: str = Form(""),
+			username: str = Form(""),
+			password: str = Form("")
 		):
-			"""Обработка формы логина и выдача authorization code."""
-			if not all([redirect_uri, code_challenge]):
-				return HTMLResponse(
-					content="<html><body><h1>Ошибка</h1><p>Отсутствуют обязательные параметры</p></body></html>",
-					status_code=400
-				)
+			"""Все параметры авторизации берём из формы, ранее выданной этому браузеру."""
+			login = policy.lookup(tx)
+			if (not login or request.cookies.get("oauth_" + tx[:16]) != tx
+					or self._get_public_urls(request).issuer != login.issuer):
+				return HTMLResponse("Форма недействительна. Начните вход заново.", status_code=400, headers=form_headers)
+			if action == "cancel":
+				policy.consume(tx)
+				if policy.allowed or bound_client(login.client_id):
+					return callback(login, error="access_denied")
+				return HTMLResponse("Вход отменён. Вкладку можно закрыть.", headers=form_headers)
+			if action != "allow" or not username:
+				return HTMLResponse("Подтвердите вход в приложении.", status_code=400, headers=form_headers)
 
-			if not self._is_redirect_uri_allowed(redirect_uri):
-				return self._redirect_uri_error(redirect_uri)
-
-			issuer = self._get_public_urls(request).issuer
 			# Валидация креденшилов через вызов к 1С health endpoint
 			try:
 				async with httpx.AsyncClient(timeout=10.0) as client:
@@ -720,7 +674,7 @@ class MCPHttpServer:
 						</head>
 						<body>
 							<h1>Недостаточно прав</h1>
-							<p class="error">Пользователь <b>{username}</b> не имеет прав на работу с MCP HTTP-сервисом в 1С.</p>
+							<p class="error">Пользователь <b>{escape(username)}</b> не имеет прав на работу с MCP HTTP-сервисом в 1С.</p>
 							<p class="hint">Обратитесь к администратору 1С для назначения роли с доступом к HTTP-сервису «{self.config.onec_service_root}».</p>
 							<p><a href="javascript:history.back()">← Вернуться назад</a></p>
 						</body>
@@ -737,34 +691,23 @@ class MCPHttpServer:
 			except Exception as e:
 				logger.error(f"Ошибка проверки креденшилов 1С: {e}")
 				return HTMLResponse(
-					content=f"<html><body><h1>Ошибка</h1><p>Не удалось подключиться к 1С: {e}</p></body></html>",
+					content="<html><body><h1>Ошибка</h1><p>Не удалось подключиться к 1С</p></body></html>",
 					status_code=503
 				)
 			
-			# Генерируем authorization code
+			# После асинхронного запроса повторно проверяем срок и одноразовость формы.
+			if not policy.consume(tx):
+				return HTMLResponse("Начните вход заново.", status_code=400, headers=form_headers)
 			code = self.oauth2_service.generate_authorization_code(
-				login=username,
-				password=password,
-				redirect_uri=redirect_uri,
-				code_challenge=code_challenge
+				login=username, password=password, redirect_uri=login.redirect_uri,
+				code_challenge=login.challenge, client_id=bound_client(login.client_id)
 			)
-			
-			# Формируем redirect URL
-			params = {"code": code}
-			if state:
-				params["state"] = state
-			params["iss"] = issuer
-			
-			# У redirect_uri могут быть свои параметры запроса (RFC 6749, п. 3.1.2)
-			separator = "&" if "?" in redirect_uri else "?"
-			redirect_url = f"{redirect_uri}{separator}{urlencode(params)}"
-			
-			logger.info(f"Authorization code выдан для пользователя {username}, redirect: {redirect_uri}")
-			return RedirectResponse(url=redirect_url, status_code=302)
-		
+			return callback(login, code=code)
+
 		@self.app.post("/revoke")
 		async def revoke_endpoint(
 			token: str = Form(None),
+			client_id: str = Form(None),
 			token_type_hint: str = Form(None)
 		):
 			"""Token Revocation (RFC 7009) — логаут клиента.
@@ -778,7 +721,7 @@ class MCPHttpServer:
 					content={"error": "invalid_request", "error_description": "Missing token"}
 				)
 
-			revoked = self.oauth2_service.revoke_token(token)
+			revoked = self.oauth2_service.revoke_token(token, bound_client(client_id))
 			logger.info(f"Запрос отзыва токена (hint={token_type_hint}): {'отозван' if revoked else 'неизвестен серверу'}")
 			return JSONResponse(status_code=200, content={})
 
@@ -786,6 +729,7 @@ class MCPHttpServer:
 		async def token_endpoint(
 			request: Request,
 			grant_type: str = Form(...),
+			client_id: str = Form(None),
 			code: str = Form(None),
 			redirect_uri: str = Form(None),
 			code_verifier: str = Form(None),
@@ -810,7 +754,7 @@ class MCPHttpServer:
 						content={"error": "invalid_request", "error_description": "Missing required parameters"}
 					)
 				
-				result = self.oauth2_service.exchange_code_for_tokens(code, redirect_uri, code_verifier)
+				result = self.oauth2_service.exchange_code_for_tokens(code, redirect_uri, code_verifier, bound_client(client_id))
 				if not result:
 					return JSONResponse(
 						status_code=400,
@@ -834,7 +778,7 @@ class MCPHttpServer:
 						content={"error": "invalid_request", "error_description": "Missing refresh_token"}
 					)
 				
-				result = self.oauth2_service.refresh_tokens(refresh_token)
+				result = self.oauth2_service.refresh_tokens(refresh_token, bound_client(client_id))
 				if not result:
 					return JSONResponse(
 						status_code=400,

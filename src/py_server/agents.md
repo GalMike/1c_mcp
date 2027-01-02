@@ -389,15 +389,15 @@ class MCPHttpServer:
      - `GET /.well-known/oauth-authorization-server` → AS Metadata (RFC 8414)
    
    - **Dynamic Client Registration (RFC 7591):**
-     - `POST /register` → фиксированный `client_id = "mcp-public-client"`, `application_type` из запроса (`web` или `native`, иначе `web`)
+     - `POST /register` → индивидуальный `client_id` и привязка к `redirect_uris` в памяти `auth/redirects.py`, `application_type` из запроса (`web` или `native`, иначе `web`)
    
    - **Authorization Code Flow:**
-     - `GET /authorize` → HTML форма логин/пароль
+     - `GET /authorize` → одноразовая форма на 5 минут с cookie, для внешних адресов показ получателя и подтверждение
      - `POST /authorize` → валидация через 1С health, генерация code, редирект с `code`, `state` и `iss` (RFC 9207, равен `issuer` из AS Metadata)
    
    - **Token endpoint:**
      - `POST /token` с `grant_type`:
-       - `authorization_code` → PKCE валидация, выдача access/refresh
+       - `authorization_code` → проверка client_id, PKCE и полного redirect_uri, выдача access/refresh
        - `refresh_token` → ротация refresh токена (старый access при этом удаляется)
        - `password` → удалён, отвечает 400 `unsupported_grant_type`
 
@@ -659,7 +659,7 @@ class OAuth2Service:
 - `MCP_OAUTH2_CODE_TTL` - TTL authorization code в секундах (по умолчанию: `120`)
 - `MCP_OAUTH2_ACCESS_TTL` - TTL access token в секундах (по умолчанию: `3600`)
 - `MCP_OAUTH2_REFRESH_TTL` - TTL refresh token в секундах (по умолчанию: `1209600`)
-- `MCP_OAUTH2_ALLOWED_REDIRECT_URIS` — точные дополнительные адреса через запятую. HTTP(S) на localhost, 127.0.0.1 и [::1] разрешён всегда с любым корректным портом и путём. Значение `*` отключает проверку списка с предупреждением. Другие шаблоны блокируют запуск OAuth2. GET и POST /authorize проверяют адрес до входа, /token сверяет его полностью.
+- `MCP_OAUTH2_ALLOWED_REDIRECT_URIS` — без настройки локальный вход обычный, внешний с подтверждением. Если список задан, разрешены только перечисленные адреса, включая локальные. Для loopback без порта допускается произвольный порт. Шаблоны запрещены. GET и POST проверяют политику до входа. /token сверяет адрес полностью, включая порт. Для новых регистраций /token и /revoke требуют тот же client_id.
   - `MCP_ONEC_USERNAME`/`MCP_ONEC_PASSWORD` игнорируются при `MCP_AUTH_MODE=oauth2`
 
 ### Файл `.env`

@@ -21,6 +21,7 @@ class AuthCodeData:
 	redirect_uri: str
 	code_challenge: str
 	exp: datetime
+	client_id: Optional[str] = None
 
 
 @dataclass
@@ -31,6 +32,7 @@ class AccessTokenData:
 	exp: datetime
 	# Парный refresh token — чтобы отозвать оба разом (RFC 7009)
 	paired_refresh: Optional[str] = None
+	client_id: Optional[str] = None
 
 
 @dataclass
@@ -42,6 +44,7 @@ class RefreshTokenData:
 	rotation_counter: int = 0
 	# Парный access token — чтобы отозвать оба разом (RFC 7009)
 	paired_access: Optional[str] = None
+	client_id: Optional[str] = None
 
 
 class OAuth2Store:
@@ -111,8 +114,11 @@ class OAuth2Store:
 		self.auth_codes[code] = data
 		logger.debug(f"Сохранён authorization code для {data.login}, expires в {data.exp}")
 	
-	def get_auth_code(self, code: str) -> Optional[AuthCodeData]:
+	def get_auth_code(self, code: str, client_id: Optional[str] = None) -> Optional[AuthCodeData]:
 		"""Получить и удалить authorization code (одноразовый)."""
+		data = self.auth_codes.get(code)
+		if data and data.client_id != client_id:
+			return None
 		data = self.auth_codes.pop(code, None)
 		if data and data.exp < datetime.now():
 			logger.debug(f"Authorization code истёк: {code}")
@@ -138,15 +144,18 @@ class OAuth2Store:
 		self.refresh_tokens[token] = data
 		logger.debug(f"Сохранён refresh token для {data.login}, expires в {data.exp}")
 	
-	def get_refresh_token(self, token: str) -> Optional[RefreshTokenData]:
+	def get_refresh_token(self, token: str, client_id: Optional[str] = None) -> Optional[RefreshTokenData]:
 		"""Получить и удалить refresh token (ротация)."""
+		data = self.refresh_tokens.get(token)
+		if data and data.client_id != client_id:
+			return None
 		data = self.refresh_tokens.pop(token, None)
 		if data and data.exp < datetime.now():
 			logger.debug(f"Refresh token истёк: {token[:16]}...")
 			return None
 		return data
 
-	def revoke(self, token: str) -> bool:
+	def revoke(self, token: str, client_id: Optional[str] = None) -> bool:
 		"""Отозвать токен и парный к нему (RFC 7009).
 
 		Клиент при логауте присылает один токен — access либо refresh.
@@ -158,6 +167,9 @@ class OAuth2Store:
 		Returns:
 			True если токен был известен
 		"""
+		owner = self.access_tokens.get(token) or self.refresh_tokens.get(token)
+		if owner and owner.client_id != client_id:
+			return False
 		found = False
 
 		access_data = self.access_tokens.pop(token, None)
@@ -212,7 +224,8 @@ class OAuth2Service:
 			"code_challenge_methods_supported": ["S256"]
 		}
 	
-	def generate_authorization_code(self, login: str, password: str, redirect_uri: str, code_challenge: str) -> str:
+	def generate_authorization_code(self, login: str, password: str, redirect_uri: str, code_challenge: str,
+			client_id: Optional[str] = None) -> str:
 		"""Сгенерировать authorization code.
 		
 		Args:
@@ -232,6 +245,7 @@ class OAuth2Service:
 			password=password,
 			redirect_uri=redirect_uri,
 			code_challenge=code_challenge,
+			client_id=client_id,
 			exp=exp
 		))
 		
@@ -254,7 +268,8 @@ class OAuth2Service:
 		
 		return computed_challenge == code_challenge
 	
-	def exchange_code_for_tokens(self, code: str, redirect_uri: str, code_verifier: str) -> Optional[Tuple[str, str, int, str]]:
+	def exchange_code_for_tokens(self, code: str, redirect_uri: str, code_verifier: str,
+			client_id: Optional[str] = None) -> Optional[Tuple[str, str, int, str]]:
 		"""Обменять authorization code на токены.
 		
 		Args:
@@ -266,7 +281,7 @@ class OAuth2Service:
 			Tuple (access_token, token_type, expires_in, refresh_token) или None
 		"""
 		# Получаем код (одноразовый)
-		code_data = self.store.get_auth_code(code)
+		code_data = self.store.get_auth_code(code, client_id)
 		if not code_data:
 			logger.warning("Недействительный или истёкший authorization code")
 			return None
@@ -292,6 +307,7 @@ class OAuth2Service:
 			login=code_data.login,
 			password=code_data.password,
 			exp=access_exp,
+			client_id=client_id,
 			paired_refresh=refresh_token
 		))
 
@@ -300,13 +316,14 @@ class OAuth2Service:
 			password=code_data.password,
 			exp=refresh_exp,
 			rotation_counter=0,
+			client_id=client_id,
 			paired_access=access_token
 		))
 		
 		logger.debug(f"Выданы токены для пользователя {code_data.login}")
 		return (access_token, "Bearer", self.access_ttl, refresh_token)
 	
-	def refresh_tokens(self, refresh_token: str) -> Optional[Tuple[str, str, int, str]]:
+	def refresh_tokens(self, refresh_token: str, client_id: Optional[str] = None) -> Optional[Tuple[str, str, int, str]]:
 		"""Обновить токены по refresh token.
 		
 		Args:
@@ -316,7 +333,7 @@ class OAuth2Service:
 			Tuple (access_token, token_type, expires_in, new_refresh_token) или None
 		"""
 		# Получаем refresh token (с ротацией - удаляется)
-		refresh_data = self.store.get_refresh_token(refresh_token)
+		refresh_data = self.store.get_refresh_token(refresh_token, client_id)
 		if not refresh_data:
 			logger.warning("Недействительный или истёкший refresh token")
 			return None
@@ -336,6 +353,7 @@ class OAuth2Service:
 			login=refresh_data.login,
 			password=refresh_data.password,
 			exp=access_exp,
+			client_id=client_id,
 			paired_refresh=new_refresh_token
 		))
 
@@ -344,13 +362,14 @@ class OAuth2Service:
 			password=refresh_data.password,
 			exp=refresh_exp,
 			rotation_counter=refresh_data.rotation_counter + 1,
+			client_id=client_id,
 			paired_access=new_access_token
 		))
 		
 		logger.debug(f"Обновлены токены для пользователя {refresh_data.login} (rotation #{refresh_data.rotation_counter + 1})")
 		return (new_access_token, "Bearer", self.access_ttl, new_refresh_token)
 	
-	def revoke_token(self, token: str) -> bool:
+	def revoke_token(self, token: str, client_id: Optional[str] = None) -> bool:
 		"""Отозвать токен (RFC 7009) — используется клиентом при логауте.
 
 		Args:
@@ -359,7 +378,7 @@ class OAuth2Service:
 		Returns:
 			True если токен был известен серверу
 		"""
-		revoked = self.store.revoke(token)
+		revoked = self.store.revoke(token, client_id)
 		if revoked:
 			logger.debug("Токен отозван вместе с парным")
 		return revoked
